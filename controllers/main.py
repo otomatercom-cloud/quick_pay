@@ -11,6 +11,7 @@ FEE_TYPES = [
     ('reservation', 'Batch Reservation Fee'),
     ('admission', 'Admission Fee'),
     ('full_course', 'Full Course Fee'),
+    ('custom', 'Custom Amount'),
 ]
 
 
@@ -51,7 +52,7 @@ class QuickPayPortal(http.Controller):
 
     @http.route('/quick-pay/fee_amount', type='json', auth='public', website=True)
     def quick_pay_fee_amount(self, batch_id=None, fee_type=None, fee_structure_id=None,
-                              phone=None, **kw):
+                              phone=None, custom_amount=None, **kw):
         """Server-side amount lookup used to update the displayed amount
         as the visitor picks a batch/fee type/phone — informational only,
         the real amount is always recomputed server-side again on submit."""
@@ -62,6 +63,7 @@ class QuickPayPortal(http.Controller):
             'fee_type': fee_type,
             'fee_structure_id': int(fee_structure_id) if fee_structure_id else False,
             'phone': phone or False,
+            'custom_amount': float(custom_amount) if custom_amount else 0.0,
         })
         breakdown = record._resolve_fee_breakdown()
         plans = []
@@ -74,6 +76,7 @@ class QuickPayPortal(http.Controller):
             'amount': breakdown['inclusive'],
             'is_balance': breakdown['is_balance'],
             'plans': plans,
+            'max_custom_amount': record.max_custom_amount if fee_type == 'custom' else 0.0,
         }
 
     @http.route('/quick-pay/submit', type='http', auth='public', website=True,
@@ -104,6 +107,13 @@ class QuickPayPortal(http.Controller):
             return render_error(_('Please select a batch.'))
         if not fee_type or fee_type not in dict(FEE_TYPES):
             return render_error(_('Please select a fee type.'))
+        if fee_type == 'custom':
+            try:
+                custom_amount = float(post.get('custom_amount') or 0)
+            except ValueError:
+                custom_amount = 0.0
+            if custom_amount <= 0:
+                return render_error(_('Please enter the amount you want to pay.'))
 
         upload = request.httprequest.files.get('payment_slip')
         if not upload or not upload.filename:
@@ -123,6 +133,8 @@ class QuickPayPortal(http.Controller):
         }
         if fee_type == 'full_course' and post.get('fee_structure_id'):
             vals['fee_structure_id'] = int(post['fee_structure_id'])
+        if fee_type == 'custom':
+            vals['custom_amount'] = custom_amount
         if post.get('admission_officer_id'):
             vals['admission_officer_id'] = int(post['admission_officer_id'])
 

@@ -94,6 +94,13 @@
                             <select name="fee_structure_id" id="qp_fee_structure_id" class="form-select"/>
                         </div>
 
+                        <div class="mb-3" id="qp_custom_wrap" style="display:none;">
+                            <label class="form-label">Amount You Want to Pay ₹ *</label>
+                            <input type="number" name="custom_amount" id="qp_custom_amount"
+                                   class="form-control" min="1" step="0.01" placeholder="e.g. 1000"/>
+                            <div class="form-text" id="qp_custom_max_note"></div>
+                        </div>
+
                         <div class="mb-3 qp-amount-box">
                             <label class="form-label" id="qp_amount_label">Amount to Pay</label>
                             <div class="qp-amount">₹ <span id="qp_amount">0.00</span></div>
@@ -128,21 +135,81 @@
                     var phoneEl = document.getElementById('qp_phone');
                     var planWrap = document.getElementById('qp_plan_wrap');
                     var planSel = document.getElementById('qp_fee_structure_id');
+                    var customWrap = document.getElementById('qp_custom_wrap');
+                    var customAmountEl = document.getElementById('qp_custom_amount');
+                    var customMaxNoteEl = document.getElementById('qp_custom_max_note');
                     var amountEl = document.getElementById('qp_amount');
                     var amountLabelEl = document.getElementById('qp_amount_label');
                     var amountNoteEl = document.getElementById('qp_amount_note');
                     var welcomePanel = document.getElementById('qp_welcome_panel');
                     var mainForm = document.getElementById('qp_main_form');
 
-                    function setFeeTypeOptionsEnabled(onlyFullCourse) {
-                        feeTypeSel.querySelectorAll('option[data-code]').forEach(function (opt) {
-                            var isFullCourse = opt.getAttribute('data-code') === 'full_course';
-                            opt.disabled = onlyFullCourse &amp;&amp; !isFullCourse;
-                            opt.style.display = (onlyFullCourse &amp;&amp; !isFullCourse) ? 'none' : '';
-                        });
-                        if (onlyFullCourse &amp;&amp; feeTypeSel.value !== 'full_course') {
-                            feeTypeSel.value = 'full_course';
+                    // allowedCodes === null means "no restriction, show everything";
+                    // otherwise only option[data-code] values in the array stay
+                    // enabled. Two independent things narrow this list down:
+                    // which fee types this specific batch actually has configured
+                    // (checked as soon as a batch is picked, regardless of phone),
+                    // and whether the student already has a balance on an existing
+                    // enrollment (checked once phone is also known) — combined by
+                    // taking the intersection of both restrictions.
+                    var batchAvailableCodes = null;
+                    var balanceOnlyCodes = null;
+
+                    function applyFeeTypeFilter() {
+                        var allowed = null;
+                        if (batchAvailableCodes &amp;&amp; balanceOnlyCodes) {
+                            allowed = batchAvailableCodes.filter(function (c) {
+                                return balanceOnlyCodes.indexOf(c) !== -1;
+                            });
+                        } else {
+                            allowed = batchAvailableCodes || balanceOnlyCodes;
                         }
+                        feeTypeSel.querySelectorAll('option[data-code]').forEach(function (opt) {
+                            var code = opt.getAttribute('data-code');
+                            var isAllowed = !allowed || allowed.indexOf(code) !== -1;
+                            opt.disabled = !isAllowed;
+                            opt.style.display = isAllowed ? '' : 'none';
+                        });
+                        if (allowed &amp;&amp; allowed.indexOf(feeTypeSel.value) === -1 &amp;&amp; allowed.length) {
+                            feeTypeSel.value = allowed[0];
+                        }
+                    }
+
+                    function refreshBatchAvailableFeeTypes() {
+                        var batchId = batchSel.value;
+                        if (!batchId) {
+                            batchAvailableCodes = null;
+                            applyFeeTypeFilter();
+                            return;
+                        }
+                        fetch('/quick-pay/batch_fee_amounts', {
+                            method: 'POST',
+                            headers: {'Content-Type': 'application/json'},
+                            body: JSON.stringify({
+                                jsonrpc: '2.0', method: 'call',
+                                params: {batch_id: batchId}
+                            })
+                        }).then(function (r) { return r.json(); })
+                          .then(function (data) {
+                            var result = data.result || {};
+                            // 'custom' isn't in this list (it has no fixed amount
+                            // to report — see the controller), but it should stay
+                            // available whenever the batch has a real course fee
+                            // plan to pay a partial amount towards, i.e. whenever
+                            // full_course itself is available.
+                            var codes = (result.fees || []).map(function (f) { return f.code; });
+                            if (codes.indexOf('full_course') !== -1) {
+                                codes.push('custom');
+                            }
+                            batchAvailableCodes = codes;
+                            applyFeeTypeFilter();
+                            refreshAmount();
+                        });
+                    }
+
+                    function setFeeTypeOptionsEnabled(onlyFullCourse) {
+                        balanceOnlyCodes = onlyFullCourse ? ['full_course', 'custom'] : null;
+                        applyFeeTypeFilter();
                     }
 
                     function checkStatus() {
@@ -176,9 +243,12 @@
                         });
                     }
 
+                    batchSel.addEventListener('change', refreshBatchAvailableFeeTypes);
+
                     function refreshAmount() {
                         var batchId = batchSel.value;
                         var feeType = feeTypeSel.value;
+                        customWrap.style.display = (feeType === 'custom') ? 'block' : 'none';
                         if (!batchId || !feeType) {
                             amountEl.textContent = '0.00';
                             planWrap.style.display = 'none';
@@ -192,14 +262,29 @@
                                 params: {
                                     batch_id: batchId, fee_type: feeType,
                                     fee_structure_id: planSel.value || null,
-                                    phone: phoneEl.value || null
+                                    phone: phoneEl.value || null,
+                                    custom_amount: customAmountEl.value || null
                                 }
                             })
                         }).then(function (r) { return r.json(); })
                           .then(function (data) {
                             var result = data.result || {};
+                            // The amount shown always reflects what the server
+                            // actually computed (including clamping a Custom
+                            // Amount to the real ceiling), never the raw
+                            // client-typed value directly — the server is the
+                            // source of truth here, same as every other fee type.
                             amountEl.textContent = (result.amount || 0).toFixed(2);
-                            if (result.is_balance) {
+                            if (feeType === 'custom') {
+                                var maxAmt = result.max_custom_amount || 0;
+                                customAmountEl.max = maxAmt;
+                                customMaxNoteEl.textContent = maxAmt > 0
+                                    ? 'You can pay any amount up to ₹' + maxAmt.toFixed(2) + '.'
+                                    : '';
+                                amountLabelEl.textContent = 'Amount to Pay';
+                                amountNoteEl.textContent =
+                                    'Transfer this amount via Bank/UPI, then upload your slip below.';
+                            } else if (result.is_balance) {
                                 amountLabelEl.textContent = 'Your Balance Due';
                                 amountNoteEl.textContent =
                                     'This is your remaining balance for this batch, not the full course fee. ' +
@@ -227,6 +312,11 @@
                     batchSel.addEventListener('change', checkStatus);
                     feeTypeSel.addEventListener('change', refreshAmount);
                     planSel.addEventListener('change', refreshAmount);
+                    var customAmountDebounce;
+                    customAmountEl.addEventListener('input', function () {
+                        clearTimeout(customAmountDebounce);
+                        customAmountDebounce = setTimeout(refreshAmount, 400);
+                    });
                     phoneEl.addEventListener('blur', checkStatus);
 
                     // Pre-filled via a batch fee-info page link (?batch_id=&amp;fee_type=&amp;phone=)

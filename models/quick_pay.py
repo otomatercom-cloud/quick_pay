@@ -10,6 +10,7 @@ FEE_TYPE_SELECTION = [
     ('reservation', 'Batch Reservation Fee'),
     ('admission', 'Admission Fee'),
     ('full_course', 'Full Course Fee'),
+    ('custom', 'Custom Amount'),
 ]
 
 STATE_SELECTION = [
@@ -83,6 +84,19 @@ class QuickPay(models.Model):
         help="True when the Full Course Fee amount shown is the student's "
              "actual remaining balance on an existing enrollment, rather "
              "than the full course price.",
+    )
+    custom_amount = fields.Float(
+        string='Custom Amount ₹', digits=(10, 2),
+        help="Only used when Fee Type is 'Custom Amount' — the exact amount "
+             "the payer chooses to pay, e.g. a partial payment toward the "
+             "balance rather than the full admission/lumpsum figure.",
+    )
+    max_custom_amount = fields.Float(
+        string='Maximum Payable ₹', compute='_compute_max_custom_amount',
+        help="The ceiling a Custom Amount payment can't exceed — the "
+             "student's real outstanding balance if they already have an "
+             "enrollment in this batch, otherwise the full course+admission "
+             "total for a brand-new admission.",
     )
 
     payment_slip = fields.Binary(string='Payment Slip', attachment=True)
@@ -199,6 +213,20 @@ class QuickPay(models.Model):
                 'gst': round(incl - excl, 2), 'gst_rate': fs[:1].gst_rate,
                 'is_balance': False,
             }
+        if self.fee_type == 'custom':
+            # A Custom Amount payment is always treated as a partial
+            # payment toward the same outstanding balance/total that
+            # Full Course Fee would show — same GST rate, same ceiling —
+            # just for whatever amount the payer actually chooses to pay
+            # right now, rather than the whole thing at once.
+            ceiling, rate, _fs = self._resolve_custom_ceiling()
+            incl = min(self.custom_amount or 0.0, ceiling) if ceiling else 0.0
+            excl = round(incl / (1 + rate / 100), 2) if rate else incl
+            return {
+                'inclusive': incl, 'exclusive': excl,
+                'gst': round(incl - excl, 2), 'gst_rate': str(rate) if rate else '0',
+                'is_balance': True,
+            }
         # full_course — prefer the real outstanding balance if the student
         # already has an enrollment in this batch (part-paid or freshly
         # admitted with dues still open); otherwise fall back to the full
@@ -241,7 +269,36 @@ class QuickPay(models.Model):
         self.ensure_one()
         return self._resolve_fee_breakdown()['inclusive']
 
-    @api.depends('batch_id', 'fee_type', 'fee_structure_id', 'phone')
+    def _resolve_custom_ceiling(self):
+        """The maximum a Custom Amount payment can be, plus the GST rate
+        to apply to it. Deliberately reuses the existing 'full_course'
+        branch of _resolve_fee_breakdown() (via a scratch in-memory
+        record) rather than recomputing the same total separately —
+        that branch already has more precise handling than a simple
+        rate-based approximation would (e.g. it uses each fee
+        structure's actual stored exclusive amount for lumpsum, not a
+        uniformly-applied rate), and duplicating it here risks a
+        rounding mismatch between what Custom Amount's ceiling shows
+        and what Full Course Fee would actually charge for the same
+        student. Returns (ceiling, gst_rate, fee_structure)."""
+        self.ensure_one()
+        scratch = self.new({
+            'batch_id': self.batch_id.id,
+            'fee_type': 'full_course',
+            'fee_structure_id': self.fee_structure_id.id,
+            'phone': self.phone,
+        })
+        breakdown = scratch._resolve_fee_breakdown()
+        rate = float(breakdown['gst_rate'] or 0)
+        fs = scratch.fee_structure_id or scratch.available_fee_structure_ids[:1]
+        return breakdown['inclusive'], rate, fs
+
+    @api.depends('batch_id', 'fee_structure_id', 'phone', 'fee_type')
+    def _compute_max_custom_amount(self):
+        for rec in self:
+            rec.max_custom_amount = rec._resolve_custom_ceiling()[0] if rec.batch_id else 0.0
+
+    @api.depends('batch_id', 'fee_type', 'fee_structure_id', 'phone', 'custom_amount')
     def _compute_fee_amount(self):
         for rec in self:
             if rec.state not in ('draft', 'submitted'):
@@ -261,7 +318,7 @@ class QuickPay(models.Model):
             rec.gst_rate = breakdown['gst_rate']
             rec.is_balance_amount = breakdown['is_balance']
 
-    @api.onchange('batch_id', 'fee_type', 'fee_structure_id')
+    @api.onchange('batch_id', 'fee_type', 'fee_structure_id', 'custom_amount')
     def _onchange_fee_inputs(self):
         self.fee_structure_id = False if self.fee_type != 'full_course' else self.fee_structure_id
         self.fee_amount = self._resolve_fee_amount()
@@ -279,6 +336,25 @@ class QuickPay(models.Model):
                     "No fee amount is configured for '%s' on batch %s. "
                     "Set it up in the batch's fee structures first."
                 ) % (dict(FEE_TYPE_SELECTION).get(rec.fee_type), rec.batch_id.name))
+
+    @api.constrains('custom_amount', 'fee_type', 'state')
+    def _check_custom_amount(self):
+        for rec in self:
+            if rec.state != 'submitted' or rec.fee_type != 'custom':
+                continue
+            if rec.custom_amount <= 0:
+                raise ValidationError(_(
+                    "Please enter an amount greater than ₹0 to pay."
+                ))
+            ceiling = rec._resolve_custom_ceiling()[0]
+            if ceiling and rec.custom_amount > ceiling:
+                raise ValidationError(_(
+                    "₹%(amount)s is more than the outstanding balance of ₹%(ceiling)s "
+                    "for this batch. Please enter an amount up to ₹%(ceiling)s."
+                ) % {
+                    'amount': f"{rec.custom_amount:,.2f}",
+                    'ceiling': f"{ceiling:,.2f}",
+                })
 
     @api.constrains('phone', 'batch_id', 'fee_type', 'state')
     def _check_duplicate_pending(self):

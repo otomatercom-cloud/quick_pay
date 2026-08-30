@@ -148,6 +148,10 @@
                                    invisible="fee_type != 'full_course'"
                                    domain="[('id', 'in', available_fee_structure_ids)]"/>
                             <field name="available_fee_structure_ids" invisible="1"/>
+                            <field name="custom_amount"
+                                   invisible="fee_type != 'custom'"
+                                   required="fee_type == 'custom'"/>
+                            <field name="max_custom_amount" invisible="fee_type != 'custom'" readonly="1"/>
                             <field name="fee_amount"/>
                             <span class="text-warning" invisible="not is_balance_amount">
                                 <i class="fa fa-info-circle"/> Outstanding balance on an existing enrollment (not the full course price)
