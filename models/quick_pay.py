@@ -528,7 +528,28 @@ class QuickPay(models.Model):
                 'fee_type': course_fs.fee_type,
                 'gst_rate': course_fs.gst_rate,
             })
+        self._propagate_admission_officer(enrollment)
         return student, enrollment
+
+    def _propagate_admission_officer(self, enrollment):
+        """Fills in assigned_officer_id from this quick.pay's own
+        admission_officer_id, so a payment made through the portal link
+        correctly attributes toward that officer's incentive once the
+        enrollment reaches due_amount=0 — whether that happens on THIS
+        payment or a later completing one. Never overwrites an existing
+        assignment: "who's responsible for collecting" is meant to stay
+        stable once set, not get reassigned by whoever a later payment
+        happens to have selected.
+
+        assigned_officer_id is added by admission_incentive_19 (an
+        optional module), not native to student.enrollment itself —
+        checked defensively rather than making quick_pay hard-depend on
+        a separate incentive feature it doesn't otherwise need.
+        """
+        if 'assigned_officer_id' not in enrollment._fields:
+            return
+        if self.admission_officer_id and not enrollment.assigned_officer_id:
+            enrollment.assigned_officer_id = self.admission_officer_id.id
 
     def _do_verify(self):
         self.ensure_one()
