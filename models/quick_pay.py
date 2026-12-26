@@ -1,8 +1,9 @@
 import base64
 import logging
+import re
 
 from odoo import _, api, fields, models
-from odoo.exceptions import UserError, ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 
 _logger = logging.getLogger(__name__)
 
@@ -23,6 +24,34 @@ STATE_SELECTION = [
 ]
 
 QUICK_PAY_SOURCE_XMLID = 'quick_pay.leads_source_quick_pay'
+
+# Set only by the verify / reject / cancel workflow, never by direct edits.
+WORKFLOW_FIELDS = {
+    'state', 'verified_by', 'verified_date', 'reject_reason', 'lead_id',
+    'student_id', 'enrollment_id', 'payment_id',
+}
+AMOUNT_FIELDS = {'fee_amount', 'base_amount', 'gst_amount', 'gst_rate', 'is_balance_amount'}
+
+
+def normalize_phone(phone):
+    digits = re.sub(r'\D', '', phone or '')
+    if len(digits) == 12 and digits.startswith('91'):
+        return digits[2:]
+    if len(digits) == 11 and digits.startswith('0'):
+        return digits[1:]
+    return digits
+
+
+def phone_variants(phone):
+    """Formats under which the same number may already be stored."""
+    raw = (phone or '').strip()
+    num = normalize_phone(raw)
+    if not num:
+        return [raw] if raw else []
+    variants = {raw, num}
+    if len(num) == 10:
+        variants |= {'0' + num, '91' + num, '+91' + num, '+91 ' + num}
+    return list(variants)
 
 
 class QuickPay(models.Model):
@@ -131,12 +160,38 @@ class QuickPay(models.Model):
         string='Matching Student',
     )
     existing_match_note = fields.Char(compute='_compute_existing_match')
+    reuse_warning = fields.Char(compute='_compute_reuse_warning')
+
+    @api.depends('transaction_number', 'payment_slip')
+    def _compute_reuse_warning(self):
+        Attachment = self.env['ir.attachment'].sudo()
+        slip_domain = [('res_model', '=', 'quick.pay'), ('res_field', '=', 'payment_slip')]
+        for rec in self:
+            others = self.browse()
+            origin = rec._origin.id
+            if origin:
+                txn = (rec.transaction_number or '').strip()
+                if txn:
+                    others |= self.sudo().search(
+                        [('id', '!=', origin), ('transaction_number', '=ilike', txn),
+                         ('state', 'in', ('submitted', 'converted'))], limit=5)
+                slip = Attachment.search(slip_domain + [('res_id', '=', origin)], limit=1)
+                if slip.checksum:
+                    ids = Attachment.search(slip_domain + [
+                        ('checksum', '=', slip.checksum), ('res_id', '!=', origin)],
+                        limit=5).mapped('res_id')
+                    others |= self.sudo().search(
+                        [('id', 'in', ids), ('state', 'in', ('submitted', 'converted'))])
+            rec.reuse_warning = _(
+                "Same payment slip or transaction number also used in: %s. "
+                "Check the bank statement before verifying."
+            ) % ', '.join(others.mapped('name')) if others else False
 
     @api.depends('phone')
     def _compute_existing_match(self):
         Lead = self.env['leads.logic'].sudo()
         for rec in self:
-            lead = Lead.search([('phone_number', '=', rec.phone)], limit=1) if rec.phone else Lead
+            lead = Lead.search([('phone_number', 'in', phone_variants(rec.phone))], limit=1) if rec.phone else Lead
             rec.existing_lead_id = lead.id if lead else False
             rec.existing_student_id = lead.student_id.id if lead and lead.student_id else False
             if lead and lead.student_id:
@@ -149,6 +204,11 @@ class QuickPay(models.Model):
                 ) % lead.name
             else:
                 rec.existing_match_note = False
+            if lead and (lead.student_id.name or lead.name or '').strip().lower() \
+                    != (rec.student_name or '').strip().lower():
+                rec.existing_match_note += _(
+                    " Name differs from this request (%s): confirm before verifying."
+                ) % (rec.student_name or '')
 
     # ── computed fee resolution (never hardcoded) ───────────────────────
     @api.depends('batch_id')
@@ -169,14 +229,14 @@ class QuickPay(models.Model):
         if not self.phone or not self.batch_id:
             return self.env['student.enrollment']
         lead = self.env['leads.logic'].sudo().search(
-            [('phone_number', '=', self.phone)], limit=1)
+            [('phone_number', 'in', phone_variants(self.phone))], limit=1)
         if not lead or not lead.student_id:
             return self.env['student.enrollment']
         return lead.student_id.enrollment_ids.filtered(
             lambda e: e.batch_id == self.batch_id)[:1]
 
     @api.model
-    def check_batch_payment_status(self, batch_id, phone):
+    def _check_batch_payment_status(self, batch_id, phone):
         """Used by both the batch fee-info page and the payment form once
         a phone number is entered — tells the UI whether to show all fee
         options (new), only the remaining balance (has_balance, hiding
@@ -337,6 +397,16 @@ class QuickPay(models.Model):
                     "Set it up in the batch's fee structures first."
                 ) % (dict(FEE_TYPE_SELECTION).get(rec.fee_type), rec.batch_id.name))
 
+    @api.constrains('fee_structure_id', 'batch_id', 'state')
+    def _check_fee_plan(self):
+        for rec in self:
+            if rec.state != 'submitted' or not rec.fee_structure_id:
+                continue
+            allowed = rec.batch_id.fee_structure_ids.filtered(
+                lambda f: f.fee_type in ('lumpsum', 'installment'))
+            if rec.fee_structure_id not in allowed:
+                raise ValidationError(_("This fee plan does not belong to the selected batch."))
+
     @api.constrains('custom_amount', 'fee_type', 'state')
     def _check_custom_amount(self):
         for rec in self:
@@ -371,13 +441,21 @@ class QuickPay(models.Model):
             if dup:
                 raise ValidationError(_(
                     "A pending payment request already exists for this "
-                    "student, batch and fee type (%s)."
-                ) % dup.name)
+                    "student, batch and fee type."
+                ))
 
     # ── create ───────────────────────────────────────────────────────────
     @api.model_create_multi
     def create(self, vals_list):
         for vals in vals_list:
+            if not self.env.su:
+                if vals.get('state') not in (None, False, 'draft', 'submitted') or any(
+                        vals.get(f) for f in WORKFLOW_FIELDS - {'state'}):
+                    raise AccessError(_("Verification fields cannot be set directly."))
+                for field in AMOUNT_FIELDS:
+                    vals.pop(field, None)
+            if vals.get('phone'):
+                vals['phone'] = normalize_phone(vals['phone']) or vals['phone']
             if vals.get('name', 'New') == 'New':
                 vals['name'] = self.env['ir.sequence'].next_by_code('quick.pay') or 'New'
             vals.setdefault('state', 'submitted')
@@ -391,8 +469,20 @@ class QuickPay(models.Model):
             })
         return records
 
+    def write(self, vals):
+        if not self.env.su and (WORKFLOW_FIELDS | AMOUNT_FIELDS) & set(vals):
+            raise AccessError(_("Use the Verify, Reject or Cancel buttons."))
+        if vals.get('phone'):
+            vals = dict(vals, phone=normalize_phone(vals['phone']) or vals['phone'])
+        return super().write(vals)
+
+    def _require_group(self, group):
+        if not self.env.su and not self.env.user.has_group(group):
+            raise AccessError(_("You are not allowed to do this."))
+
     # ── verify / reject / cancel ────────────────────────────────────────
     def action_verify(self):
+        self._require_group('quick_pay.group_quick_pay_accounts')
         for rec in self:
             if rec.state != 'submitted':
                 raise UserError(_("Only submitted requests can be verified."))
@@ -412,10 +502,11 @@ class QuickPay(models.Model):
         }
 
     def action_cancel(self):
+        self._require_group('quick_pay.group_quick_pay_manager')
         for rec in self:
             if rec.state == 'converted':
                 raise UserError(_("A converted request cannot be cancelled."))
-            rec.state = 'cancelled'
+            rec.sudo().write({'state': 'cancelled'})
             rec.message_post(body=_("Payment request cancelled."))
 
     # ── the automated admission flow ────────────────────────────────────
@@ -430,7 +521,7 @@ class QuickPay(models.Model):
     def _find_or_create_lead(self):
         self.ensure_one()
         Lead = self.env['leads.logic']
-        lead = Lead.search([('phone_number', '=', self.phone)], limit=1)
+        lead = Lead.search([('phone_number', 'in', phone_variants(self.phone))], limit=1)
         if lead:
             return lead
         vals = {
@@ -553,6 +644,9 @@ class QuickPay(models.Model):
 
     def _do_verify(self):
         self.ensure_one()
+        # Requests saved before the fee plan check existed can still be pending.
+        if self.fee_structure_id and self.fee_structure_id not in self.batch_id.fee_structure_ids:
+            raise UserError(_("%s uses a fee plan from another batch. Reject it.") % self.name)
         lead = self._find_or_create_lead()
         course_fs = self._resolve_admission_fee_structure()
         if not course_fs:
@@ -577,7 +671,7 @@ class QuickPay(models.Model):
                 },
             })
 
-        self.write({
+        self.sudo().write({
             'state': 'converted',
             'lead_id': lead.id,
             'student_id': student.id,

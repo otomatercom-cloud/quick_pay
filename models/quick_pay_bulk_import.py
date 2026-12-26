@@ -1,10 +1,11 @@
 import base64
 import io
 import logging
-import re
 
 from odoo import _, fields, models
 from odoo.exceptions import UserError
+
+from .quick_pay import normalize_phone
 
 _logger = logging.getLogger(__name__)
 
@@ -58,6 +59,7 @@ class QuickPayBulkImportWizard(models.TransientModel):
         Batch = self.env['student.batch']
         imported = 0
         skipped = []
+        seen, already = {}, {}
 
         for row_num, row in enumerate(rows[1:], start=2):
             name = self._cell(row, col.get('name'))
@@ -69,7 +71,9 @@ class QuickPayBulkImportWizard(models.TransientModel):
             if not name and not phone_raw:
                 continue  # blank trailing row
 
-            phone = re.sub(r'\D', '', str(phone_raw or ''))
+            if isinstance(phone_raw, float) and phone_raw.is_integer():
+                phone_raw = int(phone_raw)
+            phone = normalize_phone(str(phone_raw or ''))
             if not phone:
                 skipped.append(_("Row %d: no valid phone number.") % row_num)
                 continue
@@ -92,36 +96,50 @@ class QuickPayBulkImportWizard(models.TransientModel):
                 continue
 
             try:
-                qp = self.env['quick.pay'].new({
-                    'student_name': name or phone,
-                    'phone': phone,
-                    'email': email or False,
-                    'batch_id': batch.id,
-                    'fee_type': 'full_course',
-                })
-                lead = qp._find_or_create_lead()
-                course_fs = qp._resolve_admission_fee_structure()
-                if not course_fs:
-                    skipped.append(_(
-                        "Row %(r)d (%(n)s): no course fee structure configured "
-                        "for batch '%(b)s'."
-                    ) % {'r': row_num, 'n': name or phone, 'b': batch.name})
-                    continue
+                with self.env.cr.savepoint():
+                    qp = self.env['quick.pay'].new({
+                        'student_name': name or phone,
+                        'phone': phone,
+                        'email': email or False,
+                        'batch_id': batch.id,
+                        'fee_type': 'full_course',
+                    })
+                    lead = qp._find_or_create_lead()
+                    course_fs = qp._resolve_admission_fee_structure()
+                    if not course_fs:
+                        skipped.append(_(
+                            "Row %(r)d (%(n)s): no course fee structure configured "
+                            "for batch '%(b)s'."
+                        ) % {'r': row_num, 'n': name or phone, 'b': batch.name})
+                        continue
 
-                student, enrollment = self.env['quick.pay']._ensure_student_and_enrollment(
-                    lead, batch, course_fs, source_label=_('Bulk Payment Import'))
+                    student, enrollment = self.env['quick.pay']._ensure_student_and_enrollment(
+                        lead, batch, course_fs, source_label=_('Bulk Payment Import'))
 
-                self.env['student.fee.payment'].create({
-                    'enrollment_id': enrollment.id,
-                    'amount': paid_amount,
-                    'payment_mode': 'cash',
-                    'receipt_no': 'BULK-IMPORT',
-                    'remarks': _(
-                        'Bulk historical payment import (row %d). Payment mode set to '
-                        'Cash by default — actual mode not specified in the source sheet, '
-                        'correct it on the payment record if it matters for your records.'
-                    ) % row_num,
-                })
+                    # Skip rows already imported by an earlier run of the same file.
+                    key = (enrollment.id, round(paid_amount, 2))
+                    if key not in already:
+                        already[key] = self.env['student.fee.payment'].search_count([
+                            ('enrollment_id', '=', enrollment.id),
+                            ('amount', '=', paid_amount),
+                            ('receipt_no', '=', 'BULK-IMPORT')])
+                    seen[key] = seen.get(key, 0) + 1
+                    if seen[key] <= already[key]:
+                        skipped.append(_("Row %(r)d (%(n)s): already imported earlier.") % {
+                            'r': row_num, 'n': name or phone})
+                        continue
+
+                    self.env['student.fee.payment'].create({
+                        'enrollment_id': enrollment.id,
+                        'amount': paid_amount,
+                        'payment_mode': 'cash',
+                        'receipt_no': 'BULK-IMPORT',
+                        'remarks': _(
+                            'Bulk historical payment import (row %d). Payment mode set to '
+                            'Cash by default — actual mode not specified in the source sheet, '
+                            'correct it on the payment record if it matters for your records.'
+                        ) % row_num,
+                    })
                 imported += 1
             except Exception as exc:  # noqa: BLE001
                 _logger.warning("Bulk payment import failed on row %d: %s", row_num, exc)

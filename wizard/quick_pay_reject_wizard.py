@@ -1,5 +1,5 @@
 from odoo import _, fields, models
-from odoo.exceptions import ValidationError
+from odoo.exceptions import AccessError, UserError, ValidationError
 
 
 class QuickPayRejectWizard(models.TransientModel):
@@ -13,8 +13,12 @@ class QuickPayRejectWizard(models.TransientModel):
         self.ensure_one()
         if not self.reason or not self.reason.strip():
             raise ValidationError(_("Please enter a reason for rejection."))
+        if not self.env.user.has_group('quick_pay.group_quick_pay_accounts'):
+            raise AccessError(_("You are not allowed to reject payments."))
         record = self.quick_pay_id
-        record.write({
+        if record.state != 'submitted':
+            raise UserError(_("Only submitted requests can be rejected."))
+        record.sudo().write({
             'state': 'rejected',
             'reject_reason': self.reason,
             'verified_date': fields.Datetime.now(),

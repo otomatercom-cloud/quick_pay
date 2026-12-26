@@ -4,6 +4,10 @@ import logging
 from odoo import _, http
 from odoo.exceptions import ValidationError
 from odoo.http import request
+from odoo.tools import consteq
+from odoo.tools.misc import hmac as odoo_hmac
+
+from ..models.quick_pay import normalize_phone, phone_variants
 
 _logger = logging.getLogger(__name__)
 
@@ -13,6 +17,21 @@ FEE_TYPES = [
     ('full_course', 'Full Course Fee'),
     ('custom', 'Custom Amount'),
 ]
+
+
+MAX_SLIP_SIZE = 5 * 1024 * 1024
+SLIP_SIGNATURES = (b'%PDF-', b'\xff\xd8\xff', b'\x89PNG\r\n\x1a\n')
+
+
+def _receipt_token(record):
+    return odoo_hmac(record.env(su=True), 'quick_pay.receipt', record.id)
+
+
+def _to_int(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return False
 
 
 class QuickPayPortal(http.Controller):
@@ -45,7 +64,7 @@ class QuickPayPortal(http.Controller):
         """Used by the main payment form once batch+phone are both known —
         tells the UI whether to restrict Fee Type to just the balance
         (has_balance) or show the completion message (fully_paid)."""
-        status = request.env['quick.pay'].sudo().check_batch_payment_status(batch_id, phone)
+        status = request.env['quick.pay'].sudo()._check_batch_payment_status(_to_int(batch_id), phone)
         if status['status'] != 'new':
             status['company_name'] = request.env.company.name
         return status
@@ -56,14 +75,19 @@ class QuickPayPortal(http.Controller):
         """Server-side amount lookup used to update the displayed amount
         as the visitor picks a batch/fee type/phone — informational only,
         the real amount is always recomputed server-side again on submit."""
-        if not batch_id or not fee_type:
+        batch_id = _to_int(batch_id)
+        if not batch_id or fee_type not in dict(FEE_TYPES):
             return {'amount': 0.0}
+        try:
+            custom_amount = float(custom_amount or 0)
+        except (TypeError, ValueError):
+            custom_amount = 0.0
         record = request.env['quick.pay'].sudo().new({
-            'batch_id': int(batch_id),
+            'batch_id': batch_id,
             'fee_type': fee_type,
-            'fee_structure_id': int(fee_structure_id) if fee_structure_id else False,
+            'fee_structure_id': _to_int(fee_structure_id),
             'phone': phone or False,
-            'custom_amount': float(custom_amount) if custom_amount else 0.0,
+            'custom_amount': custom_amount,
         })
         breakdown = record._resolve_fee_breakdown()
         plans = []
@@ -101,9 +125,10 @@ class QuickPayPortal(http.Controller):
 
         if not student_name:
             return render_error(_('Student Name is required.'))
-        if not phone:
-            return render_error(_('Registered Mobile Number is required.'))
-        if not batch_id:
+        if not 8 <= len(normalize_phone(phone)) <= 15:
+            return render_error(_('Please enter a valid mobile number.'))
+        batch_id = _to_int(batch_id)
+        if not batch_id or batch_id not in batches.ids:
             return render_error(_('Please select a batch.'))
         if not fee_type or fee_type not in dict(FEE_TYPES):
             return render_error(_('Please select a fee type.'))
@@ -119,27 +144,36 @@ class QuickPayPortal(http.Controller):
         if not upload or not upload.filename:
             return render_error(_('Please upload your payment slip.'))
 
+        slip = upload.read(MAX_SLIP_SIZE + 1)
+        if len(slip) > MAX_SLIP_SIZE:
+            return render_error(_('The payment slip must be under 5 MB.'))
+        if not slip.startswith(SLIP_SIGNATURES):
+            return render_error(_('Please upload the slip as a PDF, JPG or PNG.'))
+
         vals = {
             'student_name': student_name,
             'phone': phone,
             'place': post.get('place') or False,
             'email': post.get('email') or False,
-            'batch_id': int(batch_id),
+            'batch_id': batch_id,
             'fee_type': fee_type,
             'transaction_number': post.get('transaction_number') or False,
             'remarks': post.get('remarks') or False,
-            'payment_slip': base64.b64encode(upload.read()),
+            'payment_slip': base64.b64encode(slip),
             'payment_slip_filename': upload.filename,
         }
         if fee_type == 'full_course' and post.get('fee_structure_id'):
-            vals['fee_structure_id'] = int(post['fee_structure_id'])
+            vals['fee_structure_id'] = _to_int(post['fee_structure_id'])
         if fee_type == 'custom':
             vals['custom_amount'] = custom_amount
-        if post.get('admission_officer_id'):
-            vals['admission_officer_id'] = int(post['admission_officer_id'])
+        officer_id = _to_int(post.get('admission_officer_id'))
+        if officer_id and officer_id in self._get_admission_officers().ids:
+            vals['admission_officer_id'] = officer_id
 
         try:
-            record = request.env['quick.pay'].sudo().create(vals)
+            # Savepoint: a failed validation must not leave the row behind.
+            with request.env.cr.savepoint():
+                record = request.env['quick.pay'].sudo().create(vals)
         except ValidationError as exc:
             return render_error(exc.args[0] if exc.args else str(exc))
         except Exception:
@@ -194,10 +228,11 @@ class QuickPayPortal(http.Controller):
         Returns one of three states: 'new' (show all fee options),
         'has_balance' (show only the remaining balance), or 'fully_paid'
         (show a completion message instead of any payment option)."""
+        batch_id = _to_int(batch_id)
         if not batch_id:
             return {'status': 'new', 'fees': []}
 
-        status = request.env['quick.pay'].sudo().check_batch_payment_status(batch_id, phone)
+        status = request.env['quick.pay'].sudo()._check_batch_payment_status(_to_int(batch_id), phone)
         if status['status'] != 'new':
             status['company_name'] = request.env.company.name
             return status
@@ -205,7 +240,7 @@ class QuickPayPortal(http.Controller):
         fees = []
         for code, label in FEE_TYPES:
             record = request.env['quick.pay'].sudo().new({
-                'batch_id': int(batch_id), 'fee_type': code, 'phone': phone or False,
+                'batch_id': batch_id, 'fee_type': code, 'phone': phone or False,
             })
             breakdown = record._resolve_fee_breakdown()
             if breakdown['inclusive'] > 0:
@@ -228,20 +263,22 @@ class QuickPayPortal(http.Controller):
         balances = []
         error = None
 
-        if ref or phone:
+        if bool(ref) != bool(phone):
+            error = _("Enter both your reference number and your mobile number.")
+        elif ref:
             Payment = request.env['quick.pay'].sudo()
-            if ref:
-                results = Payment.search([('name', '=', ref)], limit=1)
-            else:
-                results = Payment.search(
-                    [('phone', '=', phone)], order='submission_date desc', limit=50)
+            variants = phone_variants(phone)
+            results = Payment.search([('name', '=', ref), ('phone', 'in', variants)], limit=1)
 
             if not results:
-                error = _("No payment records found for that reference number or mobile number.")
+                error = _("No payment record matches that reference and mobile number.")
             else:
-                lookup_phone = phone or results[:1].phone
+                # Reference and number match: show this number's history.
+                results = Payment.search(
+                    [('phone', 'in', variants)], order='submission_date desc', limit=50)
+                lookup_phone = normalize_phone(phone)
                 lead = request.env['leads.logic'].sudo().search(
-                    [('phone_number', '=', lookup_phone)], limit=1)
+                    [('phone_number', 'in', variants)], limit=1)
                 if lead and lead.student_id:
                     for enr in lead.student_id.enrollment_ids:
                         if enr.due_amount > 0:
@@ -256,6 +293,7 @@ class QuickPayPortal(http.Controller):
         fee_type_labels = dict(FEE_TYPES)
         rows = [{
             'name': r.name,
+            'token': _receipt_token(r),
             'date': r.submission_date.strftime('%d-%b-%Y') if r.submission_date else '',
             'batch_name': r.batch_id.name,
             'fee_type_label': fee_type_labels.get(r.fee_type, r.fee_type),
@@ -270,12 +308,12 @@ class QuickPayPortal(http.Controller):
         })
 
     @http.route('/quick-pay/receipt/<string:ref>', type='http', auth='public', website=True)
-    def quick_pay_receipt_download(self, ref, **kw):
-        """Public receipt download — gated by knowing the reference
-        number itself (the same identifier used throughout the search
-        flow), not a raw sequential database id."""
+    def quick_pay_receipt_download(self, ref, token=None, **kw):
+        """Receipt download. References are sequential, so a signed token
+        (handed out only by a successful search) is also required."""
         record = request.env['quick.pay'].sudo().search([('name', '=', ref)], limit=1)
-        if not record or record.state != 'converted':
+        if (not record or record.state != 'converted'
+                or not consteq((token or '').encode(), _receipt_token(record).encode())):
             return request.not_found()
         pdf_content, _fmt = request.env['ir.actions.report'].sudo()._render_qweb_pdf(
             'quick_pay.action_report_quick_pay_receipt', record.ids)

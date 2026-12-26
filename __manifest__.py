@@ -1,6 +1,6 @@
 {
     'name': 'Quick Pay',
-    'version': '19.0.1.0.0',
+    'version': '19.0.1.1.0',
     'summary': 'Pre-admission payment collection (reservation / admission / course fee) with automated admission on verification',
     'description': """
         Public payment-request portal for prospective students to pay a

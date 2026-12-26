@@ -116,7 +116,8 @@
                         <div class="mb-3">
                             <label class="form-label">Payment Slip *</label>
                             <input type="file" name="payment_slip" class="form-control"
-                                   accept="image/*,application/pdf" required="required"/>
+                                   accept=".pdf,.jpg,.jpeg,.png" required="required"/>
+                            <div class="form-text">PDF, JPG or PNG, up to 5 MB.</div>
                         </div>
                         <div class="mb-3">
                             <label class="form-label">Remarks</label>
@@ -507,8 +508,8 @@
                         <div class="qp-batch-kicker">Quick Pay</div>
                         <h1 class="fw-bold">Search My Payment</h1>
                         <p class="text-muted">
-                            Look up your payment history using your Payment
-                            Reference Number or your registered mobile number.
+                            Enter your Payment Reference Number and your registered
+                            mobile number to see your payments.
                         </p>
                     </div>
 
@@ -519,7 +520,7 @@
                                 <input type="text" name="ref" class="form-control"
                                        placeholder="e.g. QP000123" t-att-value="ref"/>
                             </div>
-                            <div class="col-md-1 text-center text-muted">or</div>
+                            <div class="col-md-1 text-center text-muted">and</div>
                             <div class="col-md-4">
                                 <label class="form-label">Registered Mobile Number</label>
                                 <input type="tel" name="phone" class="form-control"
@@ -577,7 +578,7 @@
                                         </span>
                                     </td>
                                     <td>
-                                        <a t-if="r['state'] == 'converted'" t-attf-href="/quick-pay/receipt/#{r['name']}"
+                                        <a t-if="r['state'] == 'converted'" t-attf-href="/quick-pay/receipt/#{r['name']}?token=#{r['token']}"
                                            target="_blank" class="btn btn-sm btn-outline-primary">Download</a>
                                         <span t-else="" class="text-muted">—</span>
                                     </td>

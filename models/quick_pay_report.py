@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta
 
-from odoo import api, models
+from odoo import _, api, models
+from odoo.exceptions import AccessError
 
 FEE_TYPE_LABELS = {
     'reservation': 'Batch Reservation Fee',
@@ -25,6 +26,8 @@ class QuickPayReport(models.Model):
 
     @api.model
     def get_fee_report(self, date_from=None, date_to=None):
+        if not self.env.su and not self.env.user.has_group('quick_pay.group_quick_pay_accounts'):
+            raise AccessError(_("You are not allowed to view the fee report."))
         d_from, d_to, start, end = self._report_date_bounds(date_from, date_to)
 
         collected = self.sudo().search_read(

@@ -58,7 +58,7 @@
         <field name="name">quick.pay.kanban</field>
         <field name="model">quick.pay</field>
         <field name="arch" type="xml">
-            <kanban default_group_by="state" class="o_kanban_small_column">
+            <kanban default_group_by="state" class="o_kanban_small_column" records_draggable="false">
                 <field name="name"/>
                 <field name="student_name"/>
                 <field name="phone"/>
@@ -130,6 +130,9 @@
                          invisible="not existing_match_note">
                         <span>🔎&#160;</span>
                         <field name="existing_match_note" readonly="1" nolabel="1"/>
+                    </div>
+                    <div class="alert alert-warning" role="alert" invisible="not reuse_warning">
+                        <field name="reuse_warning" readonly="1" nolabel="1"/>
                     </div>
                     <field name="existing_lead_id" invisible="1"/>
                     <field name="existing_student_id" invisible="1"/>
